@@ -28,7 +28,7 @@ function loadHelpers(relativePath, names, env = {}) {
 
 test("Cronは1時間間隔", () => {
   const config = fs.readFileSync(path.join(ROOT, "netlify.toml"), "utf8");
-  assert.match(config, /schedule\s*=\s*"0 \* \* \* \*"/);
+  assert.match(config, /schedule\s*=\s*"30 \* \* \* \*"/);
 });
 
 test("公開URLは現在のNetlifyサイトに統一されている", () => {
