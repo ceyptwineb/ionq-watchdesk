@@ -18,6 +18,8 @@ IonQ、量子業界、米国株に影響する重要経済ニュースを収集�
 - Federal Reserve、BLS、BEA公式RSS
 - Google News、量子専門媒体RSS
 
+Google Newsは429(アクセス過多)を避けるため、毎時2本(IonQ速報・買収企業)と、3時間で一巡する4本に分けて取得します。取れなかった分は前回の一覧から引き継ぎます。量子ニュースは1媒体1日5件までです。
+
 専用追跡企業: Qubitekk、ID Quantique、Lightsynq、Capella Space、Oxford Ionics、Vector Atomic、Skyloom、Seed Innovations、SkyWater Technology。
 
 ## 環境変数

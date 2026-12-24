@@ -26,9 +26,8 @@ const IONQ_PORTFOLIO_COMPANIES = [
 ];
 
 const IONQ_PORTFOLIO_QUERIES = [
-  '"Qubitekk" OR "ID Quantique" OR "Lightsynq" OR "Oxford Ionics"',
-  '"Capella Space" OR "Vector Atomic" OR "Skyloom Global" OR "Seed Innovations"',
-  '"SkyWater Technology" OR SKYT'
+  // Google Newsへのアクセス数を抑えるため1本にまとめる(毎時実行)。
+  '"Qubitekk" OR "ID Quantique" OR "Lightsynq" OR "Oxford Ionics" OR "Capella Space" OR "Vector Atomic" OR "Skyloom Global" OR "Seed Innovations" OR "SkyWater Technology"'
 ];
 
 // ワイヤー配信をほぼリアルタイムで中継する銘柄別フィード。
@@ -77,6 +76,18 @@ const DEFAULT_LOOKBACK_MINUTES = 360;
 const MAX_COLLECTION_AGE_HOURS = 24 * 8;
 const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 6000;
+// Google Newsは同時に大量アクセスすると429で全滅するため、
+// 毎時必須の2本 + 3時間で一巡する4本に絞り、2本ずつ間隔を空けて取得する。
+const GOOGLE_CONCURRENCY = 2;
+const GOOGLE_GAP_MS = 250;
+const GOOGLE_TIMEOUT_MS = 3500;
+const GOOGLE_START_BUDGET_MS = 2500;
+const GOOGLE_ROTATION_SLOTS = 3;
+// 量子業界ニュースが1媒体で埋まらないよう、1媒体1日あたりの上限を設ける。
+const QUANTUM_SOURCE_DAILY_LIMIT = 5;
+// 前回分を引き継ぐ際の、カテゴリ別の保持上限と保持時間(時間)。
+const CARRY_LIMITS = { news: 60, competitor: 50, quantum: 60, portfolio: 30, macro: 30, ir: 40 };
+const CARRY_MAX_AGE_HOURS = { macro: 48 };
 const WATCHDESK_FALLBACK_URL = "https://ionqnews.netlify.app/";
 const SITE_URL = (process.env.WATCHDESK_URL || WATCHDESK_FALLBACK_URL).trim() || WATCHDESK_FALLBACK_URL;
 
@@ -111,7 +122,8 @@ exports.handler = async (event = {}, context = {}) => {
 
     // 収集 → 正規化(統一ID付与) → 翻訳 → キャッシュ書き込み
     const collected = await collectLatest();
-    let items = normalizeLatestItems(collected);
+    // 失敗・順番待ちの収集元があっても一覧から消えないよう、前回分を引き継ぐ。
+    let items = mergeWithPreviousItems(normalizeLatestItems(collected), previousItems);
 
     // 翻訳をAI重要度判定より先に実行する。表示の日本語化を優先し、
     // 重要度APIが遅い時でも翻訳時間を失わないようにする。
@@ -270,19 +282,27 @@ exports.handler = async (event = {}, context = {}) => {
 
 // ---------------------------------------------------------------- 収集
 
-async function collectLatest() {
+async function collectLatest(nowValue = Date.now()) {
+  const slot = Math.floor(nowValue / (60 * 60 * 1000)) % GOOGLE_ROTATION_SLOTS;
+  const google = createGoogleRunner();
+  // 先頭ほど優先。429が出たら残りは打ち切り、前回分で補う。
+  const g = {
+    speed: google.run("IonQ OR IONQ", "1d"),
+    portfolio: google.runAll(IONQ_PORTFOLIO_QUERIES, "7d"),
+    ...startRotatedQueries(google, slot)
+  };
+
   const [sec, wireNews, speedNews, officialNews, marketNews, portfolioNews, macroNews, quantumNews, competitorSec, competitorNews] = await Promise.all([
     safe(() => getSecFilings(), "sec"),
     safe(() => getWireNews(), "wire"),
-    // 速報クエリ: when:1d は新着が上に来やすい
-    safe(() => getGoogleNews("IonQ OR IONQ", "1d"), "speed"),
-    safe(() => getOfficialIonqNews(), "official"),
-    safe(() => getGoogleNews("IONQ OR $IONQ", "7d"), "market"),
-    safe(() => getIonqPortfolioNews(), "portfolio"),
-    safe(() => getMacroNews(), "macro"),
-    safe(() => getQuantumNews(), "quantum"),
+    safe(() => g.speed, "speed"),
+    safe(() => getOfficialIonqNews(g.official), "official"),
+    safe(() => g.market, "market"),
+    safe(() => getIonqPortfolioNews(g.portfolio), "portfolio"),
+    safe(() => getMacroNews(g.macro), "macro"),
+    safe(() => getQuantumNews(g.quantum), "quantum"),
     safe(() => getCompetitorSecFilings(), "csec"),
-    safe(() => getGoogleNews("(Rigetti OR RGTI OR D-Wave OR QBTS OR \"Quantum Computing Inc\" OR QUBT OR Quantinuum OR (QNT \"quantum computing\") OR \"IBM quantum\" OR \"Google quantum\" OR \"Microsoft quantum\" OR \"AWS Braket\" OR \"NVIDIA quantum\")", "7d"), "cnews")
+    safe(() => g.cnews, "cnews")
   ]);
 
   return {
@@ -304,10 +324,126 @@ async function collectLatest() {
   };
 }
 
+// 3時間で一巡する検索。1回あたり4本。
+const ROTATED_GOOGLE_QUERIES = [
+  { slot: 0, group: "market", window: "7d", query: "IONQ OR $IONQ" },
+  { slot: 0, group: "cnews", window: "7d", query: 'Rigetti OR RGTI OR "D-Wave" OR QBTS OR "Quantum Computing Inc" OR QUBT OR Quantinuum' },
+  { slot: 0, group: "quantum", window: "7d", query: '"quantum computing" OR "quantum computer" OR "quantum technology" -IONQ -$IONQ' },
+  { slot: 0, group: "macro", window: "1d", query: '("Federal Reserve" OR FOMC OR Powell OR inflation OR CPI OR PCE OR GDP OR payrolls OR "jobless claims" OR "retail sales" OR ISM OR PMI) (stocks OR Nasdaq OR "Wall Street")' },
+  { slot: 1, group: "official", window: "7d", query: "site:investors.ionq.com/news/news-details IonQ" },
+  { slot: 1, group: "quantum", window: "7d", query: '"quantum computing" (startup OR funding OR partnership OR contract OR government OR defense)' },
+  { slot: 1, group: "quantum", window: "7d", query: '"quantum error correction" OR "logical qubit" OR "ion trap" OR "superconducting qubit"' },
+  { slot: 1, group: "macro", window: "1d", query: '("Treasury yields" OR "Treasury auction" OR "debt ceiling" OR "government shutdown" OR recession OR tariffs OR sanctions OR "oil prices" OR VIX OR "credit spreads" OR "bank crisis") (stocks OR Nasdaq OR "Wall Street" OR markets)' },
+  { slot: 2, group: "cnews", window: "7d", query: '"IBM quantum" OR "Google quantum" OR "Microsoft quantum" OR "AWS Braket" OR "NVIDIA quantum"' },
+  { slot: 2, group: "quantum", window: "7d", query: '"quantum computing stocks" (analyst OR rating OR upgrade OR downgrade OR price target OR investor)' },
+  { slot: 2, group: "quantum", window: "7d", query: '"quantum fidelity" OR "two-qubit gate" OR "below threshold" OR "magic state" OR "quantum interconnect"' },
+  { slot: 2, group: "macro", window: "1d", query: '(IONQ OR "quantum stocks") (offering OR dilution OR "short seller" OR ETF OR institutional OR analyst)' }
+];
+
+function startRotatedQueries(google, slot) {
+  const groups = {};
+  ["market", "official", "macro", "quantum", "cnews"].forEach((group) => {
+    const entries = ROTATED_GOOGLE_QUERIES.filter((entry) => entry.group === group && entry.slot === slot);
+    groups[group] = entries.length
+      ? google.collect(entries.map((entry) => google.run(entry.query, entry.window)))
+      : Promise.resolve({ items: [], errors: [], waiting: true });
+  });
+  return groups;
+}
+
+// Google Newsへの全アクセスを1つの列に並べる。同時2本・間隔あり・429で打ち切り。
+function createGoogleRunner(fetcher = getGoogleNews, options = {}) {
+  const startedAt = Date.now();
+  const gapMs = options.gapMs === undefined ? GOOGLE_GAP_MS : options.gapMs;
+  const budgetMs = options.budgetMs === undefined ? GOOGLE_START_BUDGET_MS : options.budgetMs;
+  const queue = [];
+  let active = 0;
+  let blocked = false;
+
+  const next = () => {
+    if (active >= GOOGLE_CONCURRENCY || !queue.length) return;
+    const job = queue.shift();
+    if (blocked || Date.now() - startedAt > budgetMs) {
+      job.resolve({ items: [], errors: [blocked ? "Google News 429のため見送り" : "時間切れのため見送り"] });
+      next();
+      return;
+    }
+    active += 1;
+    fetcher(job.query, job.window)
+      .then((items) => job.resolve({ items, errors: [] }))
+      .catch((error) => {
+        if (/\b429\b/.test(error.message)) blocked = true;
+        console.warn(`Google News query failed: ${error.message}`);
+        job.resolve({ items: [], errors: [error.message] });
+      })
+      .finally(() => setTimeout(() => { active -= 1; next(); }, gapMs));
+  };
+
+  const run = (query, window) => new Promise((resolve) => {
+    queue.push({ query, window, resolve });
+    next();
+  });
+  const collect = async (jobs) => {
+    const results = await Promise.all(jobs);
+    return {
+      items: dedupeItems(results.flatMap((result) => result.items)),
+      errors: results.flatMap((result) => result.errors)
+    };
+  };
+  return { run, collect, runAll: (queries, window) => collect(queries.map((query) => run(query, window))) };
+}
+
+// 今回取れなかった記事を前回の一覧から引き継ぐ。今回取れた記事が常に優先。
+function mergeWithPreviousItems(items, previousItems, nowValue = Date.now()) {
+  const ids = new Set(items.map((item) => item.id));
+  const carried = (previousItems || []).filter((item) => {
+    if (!item || !item.id || ids.has(item.id)) return false;
+    if (isExcludedSource(item) || isIrrelevantWire(item)) return false;
+    if (!isCollectableItemTime(item, nowValue)) return false;
+    const maxAge = CARRY_MAX_AGE_HOURS[item.category];
+    if (maxAge && nowValue - parseItemTime(item) > maxAge * 60 * 60 * 1000) return false;
+    ids.add(item.id);
+    return true;
+  });
+  const sorted = [...items, ...carried].sort((a, b) => (parseItemTime(b) || 0) - (parseItemTime(a) || 0));
+  const quantum = new Set(limitPerSourcePerDay(sorted.filter((item) => item.category === "quantum")));
+  const counts = {};
+  return sorted.filter((item) => {
+    if (item.category === "quantum" && !quantum.has(item)) return false;
+    counts[item.category] = (counts[item.category] || 0) + 1;
+    return !CARRY_LIMITS[item.category] || counts[item.category] <= CARRY_LIMITS[item.category];
+  });
+}
+
+// 同じ媒体・同じ日の記事は、優先度の高い順に上限まで残す。
+function limitPerSourcePerDay(items, limit = QUANTUM_SOURCE_DAILY_LIMIT) {
+  const counts = new Map();
+  const kept = new Set();
+  const scored = (item) => ({ category: "quantum", ...item });
+  items.slice().sort((a, b) => compareNewsPriority(scored(a), scored(b))).forEach((item) => {
+    const day = new Date(parseItemTime(item) || 0).toISOString().slice(0, 10);
+    const key = `${String(item.source || "").toLowerCase().trim()}|${day}`;
+    const count = (counts.get(key) || 0) + 1;
+    counts.set(key, count);
+    if (count <= limit) kept.add(item);
+  });
+  return items.filter((item) => kept.has(item));
+}
+
+// 戻り値は配列、または { items, errors, waiting }。
+// 全滅ならerror、一部だけの失敗ならpartialに理由を残し、画面で気づけるようにする。
 async function safe(fn, label) {
   try {
-    const value = await fn();
-    return { value: value || [], error: null };
+    const result = await fn();
+    if (Array.isArray(result) || !result) return { value: result || [], error: null };
+    const value = result.items || [];
+    const reason = [...new Set(result.errors || [])].slice(0, 3).join(" / ") || null;
+    return {
+      value,
+      error: reason && !value.length ? reason : null,
+      partial: reason && value.length ? reason : null,
+      waiting: Boolean(result.waiting)
+    };
   } catch (error) {
     console.warn(`collect failed [${label}]: ${error.message}`);
     return { value: [], error: error.message };
@@ -315,10 +451,14 @@ async function safe(fn, label) {
 }
 
 function sourceStat(result) {
-  return { count: (result.value || []).length, error: result.error };
+  const stat = { count: (result.value || []).length, error: result.error };
+  if (result.partial) stat.partial = result.partial;
+  if (result.waiting) stat.waiting = true;
+  return stat;
 }
 
 async function getWireNews() {
+  const errors = [];
   const batches = await Promise.all(WIRE_FEEDS.map(async (feed) => {
     try {
       const response = await fetchWithTimeout(feed.url, {
@@ -336,10 +476,11 @@ async function getWireNews() {
       }));
     } catch (error) {
       console.warn(`Wire feed failed ${feed.source}: ${error.message}`);
+      errors.push(`${feed.source}: ${error.name === "AbortError" ? "timeout" : error.message}`);
       return [];
     }
   }));
-  return dedupeItems(batches.flat());
+  return { items: dedupeItems(batches.flat()), errors };
 }
 
 async function getSecFilings() {
@@ -425,24 +566,39 @@ async function getGoogleNews(query, window = "7d") {
       "User-Agent": "IONQ Watchdesk contact@example.com",
       "Accept": "application/rss+xml,text/xml"
     }
-  });
+  }, GOOGLE_TIMEOUT_MS);
   if (!response.ok) throw new Error(`Google News request failed: ${response.status}`);
   const xml = await response.text();
-  return parseItems(xml).slice(0, GOOGLE_NEWS_LIMIT);
+  return pickRecentItems(parseItems(xml), window);
+}
+
+// 検索結果は日付順とは限らず、期間外の記事が先頭に並ぶことがある。
+// 先に件数で切ると新しい記事を落とすため、期間で絞って新しい順にしてから切る。
+function pickRecentItems(items, window = "7d", nowValue = Date.now()) {
+  const maxAgeMs = (Number.parseInt(window, 10) || 7) * 24 * 60 * 60 * 1000 + 6 * 60 * 60 * 1000;
+  return items
+    .filter((item) => isCollectableItemTime(item, nowValue) && nowValue - parseItemTime(item) <= maxAgeMs)
+    .sort((a, b) => parseItemTime(b) - parseItemTime(a))
+    .slice(0, GOOGLE_NEWS_LIMIT);
 }
 
 // IonQ公式ページを直接確認し、取得できない項目だけGoogle Newsで補完する。
-async function getOfficialIonqNews() {
+async function getOfficialIonqNews(indexedPromise) {
+  const errors = [];
   const [direct, indexed] = await Promise.all([
     getIonqNewsPage().catch((error) => {
       console.warn(`IonQ direct news failed: ${error.message}`);
+      errors.push(`ionq.com: ${error.name === "AbortError" ? "timeout" : error.message}`);
       return [];
     }),
-    safeGetGoogleNews("site:investors.ionq.com/news/news-details IonQ", "7d")
+    indexedPromise
   ]);
-  return dedupeItems([...direct, ...indexed])
-    .sort((a, b) => Date.parse(b.publishedAt || 0) - Date.parse(a.publishedAt || 0))
-    .slice(0, 25);
+  return {
+    items: dedupeItems([...direct, ...indexed.items])
+      .sort((a, b) => Date.parse(b.publishedAt || 0) - Date.parse(a.publishedAt || 0))
+      .slice(0, 25),
+    errors: [...errors, ...indexed.errors]
+  };
 }
 
 async function getIonqNewsPage() {
@@ -456,11 +612,9 @@ async function getIonqNewsPage() {
   return parseIonqOfficialHtml(await response.text());
 }
 
-async function getIonqPortfolioNews() {
-  const batches = await Promise.all(
-    IONQ_PORTFOLIO_QUERIES.map((query) => safeGetGoogleNews(query, "7d"))
-  );
-  return dedupeItems(batches.flat())
+async function getIonqPortfolioNews(googlePromise) {
+  const google = await googlePromise;
+  const items = google.items
     .map((item) => {
       const companyName = matchIonqPortfolioCompany(item);
       return companyName ? { ...item, companyName, ionqPortfolio: true } : null;
@@ -468,6 +622,7 @@ async function getIonqPortfolioNews() {
     .filter(Boolean)
     .sort((a, b) => Date.parse(b.publishedAt || 0) - Date.parse(a.publishedAt || 0))
     .slice(0, 30);
+  return { items, errors: google.errors };
 }
 
 function matchIonqPortfolioCompany(item) {
@@ -514,20 +669,17 @@ function stripHtml(value) {
 
 // 株アカウントとして押さえたい金融材料。ただし一般金融ニュースを無制限に
 // 混ぜず、米株全体を動かすマクロ指標か量子株の資本市場材料に限定する。
-async function getMacroNews() {
-  const queries = [
-    '("Federal Reserve" OR FOMC OR Powell OR inflation OR CPI OR PCE OR GDP OR payrolls OR "jobless claims" OR "retail sales" OR ISM OR PMI) (stocks OR Nasdaq OR "Wall Street")',
-    '("Treasury yields" OR "Treasury auction" OR "debt ceiling" OR "government shutdown" OR recession OR tariffs OR sanctions OR "oil prices" OR VIX OR "credit spreads" OR "bank crisis") (stocks OR Nasdaq OR "Wall Street" OR markets)',
-    '(IONQ OR "quantum stocks") (offering OR dilution OR "short seller" OR ETF OR institutional OR analyst)'
-  ];
-  const [newsBatches, officialBatches] = await Promise.all([
-    Promise.all(queries.map((query) => safeGetGoogleNews(query, "1d"))),
-    Promise.all(OFFICIAL_MACRO_FEEDS.map((feed) => safeGetFeed(feed)))
+async function getMacroNews(googlePromise) {
+  const errors = [];
+  const [google, officialBatches] = await Promise.all([
+    googlePromise,
+    Promise.all(OFFICIAL_MACRO_FEEDS.map((feed) => safeGetFeed(feed, errors)))
   ]);
-  return dedupeItems([...officialBatches.flat(), ...newsBatches.flat()])
+  const items = dedupeItems([...officialBatches.flat(), ...google.items])
     .filter(isImportantMacroNews)
     .sort((a, b) => Date.parse(b.publishedAt || 0) - Date.parse(a.publishedAt || 0))
     .slice(0, 15);
+  return { items, errors: [...errors, ...google.errors] };
 }
 
 const MACRO_NEWS_RE = /federal reserve|\bfed\b|\bfomc\b|\bpowell\b|interest rates?|rate cut|rate hike|quantitative easing|quantitative tightening|balance sheet|inflation|\bcpi\b|\bpce\b|\bgdp\b|payrolls?|jobs report|jobless claims|unemployment|retail sales|\bism\b|\bpmi\b|consumer confidence|treasury yields?|treasury auction|debt ceiling|government shutdown|recession|tariffs?|sanctions?|oil prices?|crude oil|\bvix\b|volatility index|credit spreads?|bank (?:crisis|failure)|liquidity crisis|market selloff|stock offering|dilution|short seller|institutional investor|analyst|upgrade|downgrade|price target|\betf\b/i;
@@ -543,37 +695,21 @@ function isImportantMacroNews(item) {
   return MACRO_NEWS_RE.test(text) && MARKET_CONTEXT_RE.test(text);
 }
 
-async function getQuantumNews() {
-  const googleQueries = [
-    "\"quantum computing\" OR \"quantum computer\" OR \"quantum technology\" -IONQ -$IONQ",
-    "\"quantum computing\" (startup OR funding OR partnership OR contract OR government OR defense)",
-    "\"quantum computing stocks\" (analyst OR rating OR upgrade OR downgrade OR price target OR investor)",
-    "\"quantum error correction\" OR \"logical qubit\" OR \"ion trap\" OR \"superconducting qubit\"",
-    "\"quantum fidelity\" OR \"two-qubit gate\" OR \"below threshold\" OR \"magic state\" OR \"quantum interconnect\"",
-    "Quantinuum OR (QNT \"quantum computing\")"
-  ];
-
-  const batches = await Promise.all([
-    ...googleQueries.map((query) => safeGetGoogleNews(query)),
-    ...QUANTUM_RSS_FEEDS.map((feed) => safeGetFeed(feed))
+async function getQuantumNews(googlePromise) {
+  const errors = [];
+  const [google, feedBatches] = await Promise.all([
+    googlePromise,
+    Promise.all(QUANTUM_RSS_FEEDS.map((feed) => safeGetFeed(feed, errors)))
   ]);
-
-  return dedupeItems(batches.flat())
-    .filter(isQuantumRelevant)
+  const items = limitPerSourcePerDay(
+    dedupeItems([...google.items, ...feedBatches.flat()]).filter(isQuantumRelevant)
+  )
     .sort((a, b) => Date.parse(b.publishedAt || 0) - Date.parse(a.publishedAt || 0))
-    .slice(0, 30);
+    .slice(0, 40);
+  return { items, errors: [...errors, ...google.errors] };
 }
 
-async function safeGetGoogleNews(query, window = "7d") {
-  try {
-    return await getGoogleNews(query, window);
-  } catch (error) {
-    console.warn(`Google quantum query failed: ${error.message}`);
-    return [];
-  }
-}
-
-async function safeGetFeed(feed) {
+async function safeGetFeed(feed, errors = []) {
   try {
     const response = await fetchWithTimeout(feed.url, {
       headers: {
@@ -585,7 +721,8 @@ async function safeGetFeed(feed) {
     const xml = await response.text();
     return parseItems(xml, feed.source).slice(0, 12);
   } catch (error) {
-    console.warn(`Quantum feed failed ${feed.source}: ${error.message}`);
+    console.warn(`Feed failed ${feed.source}: ${error.message}`);
+    errors.push(`${feed.source}: ${error.name === "AbortError" ? "timeout" : error.message}`);
     return [];
   }
 }
@@ -814,7 +951,12 @@ const JUNK_TITLE_PATTERNS = [
   /\([A-Za-z0-9]{8,12}\)\s*(-|$)/,
   /stock forum and discussion/i,
   /stock quote price|price and forecast\b/i,
-  /depositary receipts/i
+  /depositary receipts/i,
+  // Yahoo等の銘柄・オプション価格ページ(記事ではない)
+  /\b[A-Z]{1,6}\d{6}[CP]\d{8}\b/,
+  /stock price, news, quote/i,
+  /interactive (?:stock )?chart/i,
+  /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{4} [\d.,]+ (?:put|call)\b/i
 ];
 
 function isExcludedSource(item) {
