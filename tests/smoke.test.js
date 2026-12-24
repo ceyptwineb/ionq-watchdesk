@@ -414,3 +414,131 @@ test("report APIはSecret未設定時に停止する", async () => {
   assert.equal(response.statusCode, 503);
   assert.equal(JSON.parse(response.body).error, "report_secret_not_configured");
 });
+
+// ---- 収集精度(2026-12): 落とさない・混ぜない ----
+
+function loadWatch(names, fetchImpl) {
+  const filename = path.join(ROOT, "netlify/functions/watch-ionq.js");
+  const module = { exports: {} };
+  vm.runInNewContext(
+    fs.readFileSync(filename, "utf8") + `\nmodule.exports.__test = { ${names.join(", ")} };`,
+    {
+      AbortController, URL, clearTimeout, setTimeout, module, exports: module.exports,
+      console: { log() {}, warn() {}, error() {} },
+      fetch: fetchImpl || fetch,
+      process: { env: {} }
+    },
+    { filename }
+  );
+  return module.exports.__test;
+}
+
+const HOUR = 60 * 60 * 1000;
+const newsAt = (title, hoursAgo, extra = {}) => ({
+  title, url: `https://example.com/${encodeURIComponent(title)}`, source: "Example",
+  publishedAt: new Date(Date.now() - hoursAgo * HOUR).toUTCString(), ...extra
+});
+
+test("Google Newsは同時2本までで、429が出たら残りを打ち切る", async () => {
+  const { createGoogleRunner } = loadWatch(["createGoogleRunner"]);
+  let active = 0;
+  let peak = 0;
+  let calls = 0;
+  const ok = createGoogleRunner(async () => {
+    calls += 1; const id = calls; active += 1; peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    active -= 1;
+    return [newsAt(`story number ${id}`, 1)];
+  }, { gapMs: 1 });
+  const all = await ok.runAll(["a", "b", "c", "d", "e"], "7d");
+  assert.equal(all.items.length, 5);
+  assert.ok(peak <= 2);
+
+  let blockedCalls = 0;
+  const blocked = createGoogleRunner(async () => {
+    blockedCalls += 1;
+    throw new Error("Google News request failed: 429");
+  }, { gapMs: 1 });
+  const none = await blocked.runAll(["a", "b", "c", "d", "e", "f"], "7d");
+  assert.ok(blockedCalls <= 2);
+  assert.equal(none.errors.length, 6);
+});
+
+test("検索結果は期間で絞って新しい順にしてから件数で切る", () => {
+  const { pickRecentItems } = loadWatch(["pickRecentItems"]);
+  const old = Array.from({ length: 40 }, (_, i) => newsAt(`old story ${i}`, 24 * 30));
+  const result = pickRecentItems([...old, newsAt("fresh story b", 5), newsAt("fresh story a", 2)], "7d");
+  assert.deepEqual(Array.from(result, (item) => item.title), ["fresh story a", "fresh story b"]);
+});
+
+test("収集に失敗しても前回の記事を引き継ぎ、古い記事と価格ページは引き継がない", () => {
+  const { mergeWithPreviousItems } = loadWatch(["mergeWithPreviousItems"]);
+  const previous = [
+    { id: "keep", category: "news", ...newsAt("IonQ signs new contract", 10) },
+    { id: "same", category: "news", ...newsAt("IonQ older copy of story", 3) },
+    { id: "old", category: "news", ...newsAt("IonQ very old story", 24 * 9) },
+    { id: "macro", category: "macro", ...newsAt("Fed holds interest rates", 60) },
+    { id: "quote", category: "news", ...newsAt("IONQ Dec 2026 41.000 put (IONQ261224P00041000) Stock Price, News, Quote & History", 2) }
+  ];
+  const current = [{ id: "same", category: "news", ...newsAt("IonQ newer copy of story", 3) }];
+  const merged = mergeWithPreviousItems(current, previous);
+  assert.deepEqual(Array.from(merged, (item) => item.id), ["same", "keep"]);
+  assert.equal(merged[0].title, "IonQ newer copy of story");
+});
+
+test("量子ニュースは1媒体1日5件までで、重要な記事を優先して残す", () => {
+  const { limitPerSourcePerDay } = loadWatch(["limitPerSourcePerDay"]);
+  const noon = `${new Date(Date.now() - 24 * HOUR).toISOString().slice(0, 10)}T12:00:00Z`;
+  const minor = Array.from({ length: 15 }, (_, i) => ({ title: `Quantum theory note ${i}`, source: "Quantum Zeitgeist", publishedAt: noon }));
+  const major = { title: "Researchers demonstrate logical qubit error correction below threshold in published experiment", source: "Quantum Zeitgeist", publishedAt: noon };
+  const other = { title: "Quantum startup news", source: "The Quantum Insider", publishedAt: noon };
+  const result = limitPerSourcePerDay([...minor, major, other]);
+  assert.equal(result.filter((item) => item.source === "Quantum Zeitgeist").length, 5);
+  assert.ok(result.includes(major));
+  assert.ok(result.includes(other));
+});
+
+test("価格ページを除外し、通常の記事は残す(画面側と同じ判定)", () => {
+  const { isExcludedSource } = loadWatch(["isExcludedSource"]);
+  const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
+  const start = html.indexOf("const EXCLUDED_SOURCE_PATTERNS");
+  const front = vm.runInNewContext(`${html.slice(start, html.indexOf("function isUnreadableSource"))}; isExcludedSource`);
+  const junk = [
+    "IONQ Dec 2026 41.000 put (IONQ261224P00041000) Stock Price, News, Quote & History",
+    "IONQ Dec 2026 25.500 call Interactive Stock Chart",
+    "IonQ, Inc. (IONQ) Stock Price, News, Quote & History"
+  ];
+  const real = [
+    "IonQ registers 3.45 million shares for resale",
+    "IonQ stock price falls 9% after filing",
+    "Rigetti may launch new processor in 2027, company says"
+  ];
+  junk.forEach((title) => { assert.ok(isExcludedSource({ title }), title); assert.ok(front({ title }), title); });
+  real.forEach((title) => { assert.ok(!isExcludedSource({ title }), title); assert.ok(!front({ title }), title); });
+});
+
+test("1回の収集でGoogle Newsへのアクセスは6本以内、3時間で全検索が一巡する", async () => {
+  const queries = new Set();
+  for (let hour = 0; hour < 3; hour += 1) {
+    let count = 0;
+    const { collectLatest } = loadWatch(["collectLatest"], async (url) => {
+      if (String(url).includes("news.google.com")) { count += 1; queries.add(String(url)); }
+      return { ok: true, status: 200, text: async () => "<rss></rss>", json: async () => ({}) };
+    });
+    const result = await collectLatest(hour * HOUR);
+    assert.ok(count <= 6, `hour ${hour}: ${count}`);
+    assert.equal(result.stats.speed.error, null);
+  }
+  assert.equal(queries.size, 14);
+});
+
+test("Nasdaqなど個別の取得失敗を収集状態に残す", async () => {
+  const { collectLatest } = loadWatch(["collectLatest"], async (url) => {
+    if (/nasdaq|news\.google/.test(String(url))) return { ok: false, status: /nasdaq/.test(url) ? 403 : 429, text: async () => "" };
+    return { ok: true, status: 200, text: async () => "<rss></rss>", json: async () => ({}) };
+  });
+  const { stats } = await collectLatest(0);
+  assert.match(stats.wire.error, /Nasdaq\/IONQ: wire_403/);
+  assert.match(stats.speed.error, /429/);
+  assert.equal(stats.official.waiting, undefined);
+});

@@ -734,13 +734,16 @@
         return;
       }
       const failed = entries.filter(function (pair) { return pair[1] && pair[1].error; });
-      const empty = entries.filter(function (pair) { return pair[1] && !pair[1].error && pair[1].count === 0; });
+      const empty = entries.filter(function (pair) { return pair[1] && !pair[1].error && !pair[1].waiting && pair[1].count === 0; });
+      const partial = entries.filter(function (pair) { return pair[1] && pair[1].partial; });
       const stale = Number.isFinite(cacheAge) && cacheAge > 2 * 60 * 60 * 1000;
       const parts = ["正常 " + (entries.length - failed.length) + "/" + entries.length];
       if (failed.length) parts.push("失敗 " + failed.map(function (pair) { return pair[0]; }).join(","));
+      if (partial.length) parts.push("一部失敗 " + partial.map(function (pair) { return pair[0]; }).join(","));
       if (empty.length) parts.push("0件 " + empty.map(function (pair) { return pair[0]; }).join(","));
       if (stale) parts.push("更新2時間超");
       el.sources.textContent = "収集 " + parts.join(" / ");
+      el.sources.title = failed.concat(partial).map(function (pair) { return pair[0] + ": " + (pair[1].error || pair[1].partial); }).join("\n");
       el.sources.style.color = failed.length || stale ? "#b54434" : "";
     }
 
@@ -1730,7 +1733,12 @@
       /\([A-Za-z0-9]{8,12}\)\s*(-|$)/,
       /stock forum and discussion/i,
       /stock quote price|price and forecast\b/i,
-      /depositary receipts/i
+      /depositary receipts/i,
+      // Yahoo等の銘柄・オプション価格ページ(記事ではない)
+      /\b[A-Z]{1,6}\d{6}[CP]\d{8}\b/,
+      /stock price, news, quote/i,
+      /interactive (?:stock )?chart/i,
+      /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{4} [\d.,]+ (?:put|call)\b/i
     ];
 
     function isExcludedSource(item) {
