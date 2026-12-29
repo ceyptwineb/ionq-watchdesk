@@ -542,3 +542,55 @@ test("Nasdaqなど個別の取得失敗を収集状態に残す", async () => {
   assert.match(stats.speed.error, /429/);
   assert.equal(stats.official.waiting, undefined);
 });
+
+function scoringFromBothSides() {
+  const names = ["newsPriorityScore"];
+  const back = loadHelpers("netlify/functions/watch-ionq.js", names).__test.newsPriorityScore;
+  const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
+  const signalText = html.match(/function signalText\(item\) \{[\s\S]*?\n    \}/)[0];
+  const block = html.slice(html.indexOf("const HIGH_IMPACT_NEWS_RE"), html.indexOf("function compareNewsPriority"));
+  const front = vm.runInNewContext(`${signalText}\n${block}; newsPriorityScore`);
+  return [back, front];
+}
+
+const SCORING_CASES = [
+  // [分類, 媒体, 見出し, 最低点, 最高点]
+  ["ir", "IonQ公式", "IonQ and Indian Institute of Science Sign MOU to Establish Quantum Center of Excellence", 60, 79],
+  ["news", "PR Newswire", "Flex Set to Join S&P 500; IonQ to Join S&P MidCap 400; Others to Join S&P SmallCap 600", 80, 100],
+  ["news", "Reuters", "IonQ registers resale of 3.45 million shares", 60, 100],
+  ["news", "Reuters", "IonQ to acquire Elisity", 60, 100],
+  ["news", "Business Wire", "IonQ Appoints New Chief Executive Officer", 60, 100],
+  ["news", "bsinews.id", "IonQ Dilution and Loss Risks Ahead of 2027", 0, 59],
+  ["news", "FourWeekMBA", "IonQ Paid $1.15 Billion in Stock for Elisity", 0, 59],
+  ["news", "Yahoo Finance", "Don't Buy IonQ Stock Just Because It Looks Cheap", 0, 39],
+  ["news", "TOKENPOST", "IonQ Shares Fall 5.28% in Wednesday Afternoon Trading", 0, 39],
+  ["competitor", "BigGo Finance", "Morgan Stanley Names Quantinuum Top Pick in Quantum Computing, Upgrades to Overweight", 0, 59],
+  ["competitor", "Quantum Zeitgeist", "IBM Finds A Way To Measure Logical Qubits Without Adding Extra Hardware", 80, 100],
+  // 「hidden order」「operating」を注文・格付けと取り違えない
+  ["quantum", "Quantum Zeitgeist", "Local noise cannot create one kind of hidden order in thin quantum systems", 0, 39],
+  ["news", "Local News", "IonQ explains operating hours of its visitor lobby", 0, 39]
+];
+
+test("採点: 提携・指数入りを拾い、煽り・株価だけ・低品質媒体は候補にしない(画面側も同点)", () => {
+  const [back, front] = scoringFromBothSides();
+  SCORING_CASES.forEach(([category, source, title, min, max]) => {
+    const item = { category, source, title };
+    const score = back(item);
+    assert.ok(score >= min && score <= max, `${score}: ${title}`);
+    assert.equal(front(item), score, `画面側と不一致: ${title}`);
+  });
+  const official = { category: "news", source: "PR Newswire", title: "IonQ shares rise 5% after record revenue" };
+  assert.ok(back(official) >= 80, "公式発表には上限をかけない");
+});
+
+test("米国以外の市場ニュースは収集枠に入れず、同名の別会社をIonQグループにしない", () => {
+  const { isImportantMacroNews, matchIonqPortfolioCompany } = loadWatch(["isImportantMacroNews", "matchIonqPortfolioCompany"]);
+  ["India VIX jumps as Nifty stocks fall on inflation worries", "HoSE market cap rises as stocks gain on GDP growth of 8%"].forEach((title) => {
+    assert.equal(isImportantMacroNews({ title, source: "News" }), false, title);
+  });
+  ["Nikkei plunge and BOJ interest rates drag Nasdaq futures lower", "Fed holds interest rates as tech stocks rise"].forEach((title) => {
+    assert.equal(isImportantMacroNews({ title, source: "News" }), true, title);
+  });
+  assert.equal(matchIonqPortfolioCompany({ title: "Seed Innovations (LSE:SEED) Lands On Cannabis Watchlists", source: "Kalkine Media" }), "");
+  assert.equal(matchIonqPortfolioCompany({ title: "IonQ's Seed Innovations wins defense work", source: "" }), "Seed Innovations");
+});

@@ -21,7 +21,8 @@ const IONQ_PORTFOLIO_COMPANIES = [
   { name: "Oxford Ionics", pattern: /\boxford ionics\b/i },
   { name: "Vector Atomic", pattern: /\bvector atomic\b/i },
   { name: "Skyloom", pattern: /\bskyloom(?: global)?\b/i },
-  { name: "Seed Innovations", pattern: /\bseed innovations\b/i },
+  // ロンドン上場の投資会社 Seed Innovations Ltd(LSE:SEED) は同名の別会社
+  { name: "Seed Innovations", pattern: /\bseed innovations\b/i, context: /ionq|quantum|colorado/i },
   { name: "SkyWater Technology", pattern: /\bskywater(?: technology)?\b|\bskyt\b/i }
 ];
 
@@ -627,7 +628,7 @@ async function getIonqPortfolioNews(googlePromise) {
 
 function matchIonqPortfolioCompany(item) {
   const text = `${item && item.title || ""} ${item && item.source || ""}`;
-  const company = IONQ_PORTFOLIO_COMPANIES.find((entry) => entry.pattern.test(text));
+  const company = IONQ_PORTFOLIO_COMPANIES.find((entry) => entry.pattern.test(text) && (!entry.context || entry.context.test(text)));
   return company ? company.name : "";
 }
 
@@ -692,6 +693,8 @@ function isImportantMacroNews(item) {
   if (OFFICIAL_MACRO_SOURCE_RE.test(item.source || "")) {
     return OFFICIAL_MACRO_RELEASE_RE.test(text) || MACRO_NEWS_RE.test(text);
   }
+  // 収集枠は15件なので、米国以外の市場ニュースで埋めない
+  if (isForeignMarketNews(item)) return false;
   return MACRO_NEWS_RE.test(text) && MARKET_CONTEXT_RE.test(text);
 }
 
@@ -1598,14 +1601,41 @@ function notificationReason(item, nowValue, postedIds, notifiedIds, knownIds = n
 
 // 投稿枠を使う価値で判定する。速報80点、投稿候補60点。
 // 既報・プレビューはハード上限を設け、重要語の足し算だけで昇格させない。
-const HIGH_IMPACT_NEWS_RE = /earnings|revenue|guidance|quarterly results?|annual results?|contract|award|order|bookings?|backlog|multi[ -]year|definitive agreement|\$\s?\d[\d,.]*\s?(?:million|billion)|\d[\d,.]*\s?(?:million|billion) dollars|funding|financing|raises?|raised|offering|convertible|acquisition|merger|buyout|dilution|upgrade|downgrade|price target|rating|breakthrough|logical qubit|error correction|fault[ -]tolerant|quantum advantage|legislation|appropriation|government budget|executive order|national strategy|export controls?|debt ceiling|government shutdown|short seller/i;
-const MATERIAL_NEWS_RE = /deal|partnership|strategic|collaboration|customer|deployment|government|defense|army|navy|air force|darpa|doe|nasa|commercial|production|data center|investment|stake|analyst/i;
+const HIGH_IMPACT_NEWS_RE = /earnings|revenue|guidance|quarterly results?|annual results?|contract|\baward|\b(?:purchase orders?|orders (?:for|from|worth)|record orders?|new orders?)\b|bookings?|backlog|multi[ -]year|definitive agreement|\$\s?\d[\d,.]*\s?(?:million|billion)|\d[\d,.]*\s?(?:million|billion) dollars|funding|financing|raises?|raised|offering|convertible|acquisition|\bacquir(?:es?|ed|ing)\b|merger|buyout|dilution|breakthrough|logical qubit|error correction|fault[ -]tolerant|quantum advantage|legislation|appropriation|government budget|executive order|national strategy|export controls?|debt ceiling|government shutdown|short seller|\b(?:joins?|joining|added to|enters?|addition to|removed from|inclusion in)\b.{0,40}(?:s&(?:amp;)?p (?:500|midcap|smallcap)|russell \d|nasdaq[- ]100|\bmsci\b)|\bindex inclusion\b|\bresale of\b.*\bshares\b/i;
+const MATERIAL_NEWS_RE = /\bdeals?\b|partnership|strategic|collaboration|customer|deployment|government|defense|army|navy|air force|darpa|\bdoe\b|\bnasa\b|commercial|production|data center|investment|\bstake\b|analyst|\bmou\b|memorandum of understanding|\bsign(?:s|ed)?\b.*\b(?:agreement|pact)\b|\bpartner(?:s|ed|ing)?\b|\bteam(?:s|ed)? up\b|joint (?:venture|research|lab)|cent(?:er|re) of excellence|\bselect(?:s|ed)\b|\bchosen\b|\b(?:names?|appoints?)\b.*\b(?:ceo|chief executive)\b|\b(?:upgrades?|downgrades?|price target|ratings?)\b/i;
 const CRITICAL_MACRO_RE = /emergency rate cut|emergency rate hike|market crash|market selloff|bank (?:crisis|failure|collapse)|liquidity crisis|debt default|government shutdown begins|trading halt|vix (?:spikes?|surges?)/i;
 const MARKET_MOVING_MACRO_RE = /(?:federal reserve|\bfed\b|\bfomc\b).*(?:cuts?|hikes?|holds?|decision|statement)|(?:rate cut|rate hike|interest rate decision)|consumer price index summary|producer price index summary|employment situation|jobs report|nonfarm payrolls?|gross domestic product|personal income and outlays|\bcpi\b.*(?:rises?|falls?|increases?|decreases?|\d)|\bpce\b.*(?:rises?|falls?|increases?|decreases?|\d)|\bgdp\b.*(?:growth|grows?|contracts?|beats?|misses?|\d)|unemployment.*(?:rises?|falls?|\d)|jobless claims.*(?:jumps?|rises?|falls?|drops?|\d)|treasury auction.*(?:weak|strong|yield|demand)|yields?.*(?:surges?|jumps?|spikes?)/i;
-const LOW_VALUE_NEWS_RE = /should you buy|is .* a buy|stock price prediction|price forecast|where will .* stock|why .* stock|could .* stock|millionaire.?maker|technical analysis|unusual options|options trading|short interest|wall street thinks|top \d+ .*stocks?/i;
+const LOW_VALUE_NEWS_RE = /should you buy|is .* a buy|stock price prediction|price forecast|where will .* stock|why .* stock|could .* stock|millionaire.?maker|technical analysis|unusual options|options trading|short interest|wall street thinks|top \d+ .*stocks?|don.?t buy|better buy|stocks? to (?:buy|watch|own)|trending stock|looks? cheap|brokers suggest|before (?:betting|buying|placing)|\bgf (?:score|value)\b|what it takes to reach|\bupside\b|stock community|what.?s happening|watchlists?\b|stock ?holders watch/i;
 const RECAP_NEWS_RE = /weekly (?:roundup|recap)|news roundup|year in review|look(?:ing)? back|revisited|what we (?:know|learned)|previously announced|earlier this (?:week|month|year)|last quarter|history of/i;
 const PREVIEW_NEWS_RE = /what to expect|earnings preview|ahead of (?:earnings|results)|set to report|scheduled to (?:report|announce)|will report|earnings date|could announce|expected to announce/i;
 const PRIMARY_SOURCE_RE = /sec edgar|ionq ir|ionq公式|quantinuum ir|nasdaq\/(?:ionq|qnt)|business wire|globenewswire|pr newswire|nature|science|arxiv|university|\.gov\b|darpa|department of defense|department of energy|federal reserve|\bbls\b|bureau of labor statistics|\bbea\b|bureau of economic analysis/i;
+
+// 媒体や記事の種類による上限。重要語があっても投稿候補(60点)に上げない。
+// index.htmlとwatch-ionq.jsの両方に同じロジックあり(変更時は両方)。
+const LOW_QUALITY_SOURCE_RE = /\.id$|limapagi|journalarta|fourweekmba|foreign policy journal|scanx|gazewire|gurufocus|tokenpost|trefis|moomoo|kalkine|biggo|rolling ?out|fxleaders|simply wall st|24\/7 wall st|inventiva|vietnam\.vn/i;
+const PRICE_MOVE_RE = /\b(?:stocks?|shares?)\b[^:;]*\b(?:rises?|rose|falls?|fell|drops?|dropped|slips?|slid(?:es|ing)?|tumbles?|jumps?|surges?|soars?|climb(?:s|ing)?|gains?|plunges?|sinks?|declin(?:es?|ing)|rall(?:y|ies)|stalls?|down|up (?:after|on|today|\d))\b|\b(?:falls?|down|up|rises?|gains?|drops?) \d+(?:\.\d+)?%/i;
+const FOREIGN_MARKET_RE = /\b(?:nifty|sensex|india|rbi|hose|vn-?index|vietnam|indonesia|jakarta|rupiah|pakistan|psx|bangladesh|sri lanka|kospi|korea|hang seng|hong kong|shanghai|ftse|uk|britain|bank of england|ecb|euro ?zone|dax|asx|australia|rba|nigeria|naira|kenya|ghana|egypt|turkey|brazil|canada|tsx|philippines|malaysia|ringgit|thailand|singapore|nikkei|topix|japan|boj)\b/i;
+const US_MARKET_RE = /\bfed\b|federal reserve|\bfomc\b|nasdaq|s&(?:amp;)?p 500|wall st(?:reet)?\b|\bdow\b|treasury|ionq|quantum/i;
+
+// 米国市場に触れていない、ほかの国の市場ニュース
+function isForeignMarketNews(item) {
+  const title = String(item && item.title || "");
+  return FOREIGN_MARKET_RE.test(title) && !US_MARKET_RE.test(title) && !/\bU\.?S\.?\b/.test(title);
+}
+
+function capPriorityScore(item, score) {
+  const title = String(item.title || "");
+  const source = String(item.source || "").trim();
+  const official = Boolean(item.form) || PRIMARY_SOURCE_RE.test(source);
+  let cap = 100;
+  if (!official) {
+    if (LOW_VALUE_NEWS_RE.test(title)) cap = Math.min(cap, 39);
+    if (LOW_QUALITY_SOURCE_RE.test(source)) cap = Math.min(cap, 49);
+    if (item.category !== "macro" && PRICE_MOVE_RE.test(title)) cap = Math.min(cap, HIGH_IMPACT_NEWS_RE.test(title) ? 59 : 39);
+    if (item.category === "macro" && isForeignMarketNews(item)) cap = Math.min(cap, 20);
+  }
+  return Math.min(score, cap);
+}
 
 function heuristicPriorityScore(item) {
   const text = `${item.title || ""} ${item.source || ""} ${item.label || ""} ${item.description || ""}`.toLowerCase();
@@ -1642,7 +1672,7 @@ function mergeAiPriorityScore(baseScore, aiScore) {
 
 function newsPriorityScore(item, nowValue = Date.now()) {
   const mergedScore = mergeAiPriorityScore(heuristicPriorityScore(item), item.aiPriorityScore);
-  return Math.max(mergedScore, technicalImportanceScore(item));
+  return capPriorityScore(item, Math.max(mergedScore, technicalImportanceScore(item)));
 }
 
 function isNotificationWorthy(item, nowValue) {
