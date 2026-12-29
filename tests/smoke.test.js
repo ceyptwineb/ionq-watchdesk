@@ -594,3 +594,22 @@ test("米国以外の市場ニュースは収集枠に入れず、同名の別�
   assert.equal(matchIonqPortfolioCompany({ title: "Seed Innovations (LSE:SEED) Lands On Cannabis Watchlists", source: "Kalkine Media" }), "");
   assert.equal(matchIonqPortfolioCompany({ title: "IonQ's Seed Innovations wins defense work", source: "" }), "Seed Innovations");
 });
+
+test("投稿タスク用の写しは直近72時間だけを、公開項目と投稿済みの印つきで書き出す", () => {
+  const { buildFeed } = require("../scripts/build-feed.js");
+  const now = Date.parse("2026-12-29T06:00:00Z");
+  const latest = {
+    cachedAt: "2026-12-29T05:30:00Z",
+    items: [
+      { id: "a", title: "新しい記事", source: "X", publishedAt: "2026-12-29T01:00:00Z", url: "https://example.com/a", secretField: "no" },
+      { id: "b", title: "古い記事", source: "X", publishedAt: "2026-12-20T01:00:00Z", url: "https://example.com/b" }
+    ]
+  };
+  const feed = buildFeed(latest, { ids: ["a"] }, now);
+  assert.equal(feed.items.length, 1);
+  assert.equal(feed.items[0].posted, true);
+  assert.equal("secretField" in feed.items[0], false);
+  assert.equal(feed.cachedAt, latest.cachedAt);
+  assert.equal(buildFeed(latest, null, now).postedKnown, false);
+  assert.throws(() => buildFeed({ items: [] }, null, now));
+});

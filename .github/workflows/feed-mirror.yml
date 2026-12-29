@@ -1,0 +1,34 @@
+name: feed-mirror
+# ウォッチデスクの一覧を feed ブランチへ写す。X自動投稿タスクが読む。
+# feed ブランチは毎回1コミットで作り直すので、履歴は増えない。
+on:
+  schedule:
+    - cron: "4,33 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/feed-mirror.yml", "scripts/build-feed.js"]
+permissions:
+  contents: write
+concurrency:
+  group: feed-mirror
+  cancel-in-progress: true
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/build-feed.js /tmp/feed/latest.json
+      - name: Publish to feed branch
+        run: |
+          cd /tmp/feed
+          git init -q -b feed
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json
+          git commit -q -m "feed更新 [skip ci] [skip netlify]"
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" feed
